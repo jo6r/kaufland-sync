@@ -2,8 +2,8 @@
 """
 Skript pro zalozeni novych Kaufland nabidek z listu EANu.
 
-- Nacte EANy ze souboru scripts/data/shoptet_new_offer.csv
-- Pro kazdy EAN dohleda cenu v scripts/data/shoptet.csv
+- Nacte EANy ze souboru data/shoptet_new_offer.csv
+- Pro kazdy EAN dohleda cenu v data/shoptet.csv
 - Cenu v CZK navysi o 13 %:
 - PL storefront upravenou cenu CZK navysi o 11% a prevede do PLN
 - Ostatni storefronty upravenou cenu CZK navysi o 11% a prevede do EUR
@@ -18,7 +18,7 @@ import sys
 import time
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 import requests
@@ -225,7 +225,7 @@ def create_offer(
     storefront: str,
     listing_price: int,
     id_offer: str,
-) -> bool:
+) -> Tuple[bool, str]:
     payload = {
         "id_product": id_product,
         "condition": "NEW",
@@ -249,7 +249,7 @@ def create_offer(
             id_product,
             listing_price,
         )
-        return True
+        return True, ""
     except requests.HTTPError as exc:
         if exc.response is not None and exc.response.status_code == 401:
             logger.error("Chyba 401 Unauthorized pri vytvareni nabidky - prerusuji provadeni.")
@@ -264,16 +264,17 @@ def create_offer(
             error_body,
             payload,
         )
+        return False, error_body
     except Exception as exc:
+        error_msg = str(exc)
         logger.error(
             "[%s] Neocekavana chyba pri vytvareni nabidky pro EAN %s (id_product=%s): %s",
             storefront,
             ean,
             id_product,
-            exc,
+            error_msg,
         )
-
-    return False
+        return False, error_msg
 
 
 def main() -> None:
@@ -285,6 +286,7 @@ def main() -> None:
     script_dir = Path(__file__).resolve().parent
     new_offer_eans_path = script_dir / "data" / "shoptet_new_offer.csv"
     shoptet_source_path = script_dir / "data" / "shoptet.csv"
+    output_path = script_dir / "data" / "shoptet_new_offer_output.csv"
 
     logger.info("Nacitam EANy z %s", new_offer_eans_path)
     target_eans = load_target_eans(new_offer_eans_path)
@@ -301,40 +303,78 @@ def main() -> None:
     created_count = 0
     failed_count = 0
 
-    for index, ean in enumerate(target_eans, start=1):
-        logger.info("Zpracovavam EAN %s/%s: %s", index, len(target_eans), ean)
+    with open(output_path, mode="w", encoding="utf-8", newline="") as out_f:
+        fieldnames = ["ean", "id_offer", "id_product", "storefront", "listing_price", "status", "api_message"]
+        writer = csv.DictWriter(out_f, fieldnames=fieldnames)
+        writer.writeheader()
 
-        offer_data = offer_data_by_ean.get(ean)
-        if offer_data is None:
-            logger.warning("EAN %s nema cenu nebo code v souboru shoptet.csv - preskakuji.", ean)
-            missing_price_count += 1
-            continue
+        for index, ean in enumerate(target_eans, start=1):
+            logger.info("Zpracovavam EAN %s/%s: %s", index, len(target_eans), ean)
 
-        price_halere = int(offer_data["price_halere"])
-        id_offer = str(offer_data["id_offer"])
+            offer_data = offer_data_by_ean.get(ean)
+            if offer_data is None:
+                logger.warning("EAN %s nema cenu nebo code v souboru shoptet.csv - preskakuji.", ean)
+                missing_price_count += 1
+                writer.writerow({
+                    "ean": ean,
+                    "id_offer": "",
+                    "id_product": "",
+                    "storefront": "",
+                    "listing_price": "",
+                    "status": "MISSING_PRICE",
+                    "api_message": "",
+                })
+                out_f.flush()
+                continue
 
-        id_product = resolve_product_id_by_ean(client, ean)
-        if id_product is None:
-            missing_product_count += 1
-            continue
+            price_halere = int(offer_data["price_halere"])
+            id_offer = str(offer_data["id_offer"])
 
-        for storefront in TARGET_STOREFRONTS:
-            listing_price = calculate_target_listing_price(price_halere, storefront)
-            is_created = create_offer(
-                client=client,
-                id_product=id_product,
-                ean=ean,
-                storefront=storefront,
-                listing_price=listing_price,
-                id_offer=id_offer,
-            )
-            if is_created:
-                created_count += 1
-            else:
-                failed_count += 1
+            id_product = resolve_product_id_by_ean(client, ean)
+            if id_product is None:
+                missing_product_count += 1
+                writer.writerow({
+                    "ean": ean,
+                    "id_offer": id_offer,
+                    "id_product": "",
+                    "storefront": "",
+                    "listing_price": "",
+                    "status": "PRODUCT_NOT_FOUND",
+                    "api_message": "",
+                })
+                out_f.flush()
+                continue
 
-            # Kratka pauza proti API rate limitum
-            time.sleep(REQUEST_DELAY_SECONDS)
+            for storefront in TARGET_STOREFRONTS:
+                listing_price = calculate_target_listing_price(price_halere, storefront)
+                is_created, api_message = create_offer(
+                    client=client,
+                    id_product=id_product,
+                    ean=ean,
+                    storefront=storefront,
+                    listing_price=listing_price,
+                    id_offer=id_offer,
+                )
+                if is_created:
+                    created_count += 1
+                    status = "CREATED"
+                else:
+                    failed_count += 1
+                    status = "FAILED"
+                
+                writer.writerow({
+                    "ean": ean,
+                    "id_offer": id_offer,
+                    "id_product": id_product,
+                    "storefront": storefront,
+                    "listing_price": listing_price,
+                    "status": status,
+                    "api_message": api_message,
+                })
+                out_f.flush()
+
+                # Kratka pauza proti API rate limitum
+                time.sleep(REQUEST_DELAY_SECONDS)
 
     logger.info(
         "Hotovo. Vytvoreno: %s, selhalo: %s, chybi cena: %s, nenalezen produkt: %s",
@@ -343,7 +383,7 @@ def main() -> None:
         missing_price_count,
         missing_product_count,
     )
-
+    logger.info("Vystup ulozen do %s", output_path)
 
 if __name__ == "__main__":
     main()

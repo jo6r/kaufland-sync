@@ -42,7 +42,7 @@ STOREFRONT = "cz"
 SCRIPTS_DIR = Path(__file__).resolve().parent
 NEW_PRODUCT_CSV = SCRIPTS_DIR / "data" / "shoptet_new_product.csv"
 SHOPTET_SOURCE_CSV = SCRIPTS_DIR / "data" / "shoptet.csv"
-RESULTS_CSV = SCRIPTS_DIR / "data" / "shoptet_create_new_product_results.csv"
+RESULTS_CSV = SCRIPTS_DIR / "data" / "shoptet_new_product_results.csv"
 
 
 def normalize_ean(raw: Optional[str]) -> str:

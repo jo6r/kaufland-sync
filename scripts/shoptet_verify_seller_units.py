@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Skript pro ověření existujících nabídek (jednotek) na Kauflandu z feedu Shoptetu.
-Zpracovává EAN kódy z 'shoptet.csv', stahuje detaily produktů a jejich prodejních
+Zpracovává EAN kódy z 'shoptet_verify_seller_units.csv', stahuje detaily produktů a jejich prodejních
 jednotek z Kaufland API. Obohacuje data o stav z pohledu prodejce a výsledky
-ukládá do 'shoptet_verify_seller_units.csv'.
+ukládá do 'shoptet_verify_seller_units_output.csv'.
 """
 
 import os
@@ -13,7 +13,7 @@ import hmac
 import time
 import csv
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from dotenv import load_dotenv
 import requests
 
@@ -26,14 +26,14 @@ KAUFLAND_SECRET_KEY = os.getenv("KAUFLAND_SECRET_KEY")
 KAUFLAND_BASE_URL = os.getenv("KAUFLAND_BASE_URL", "https://sellerapi.kaufland.com/v2")
 KAUFLAND_STOREFRONT = os.getenv("KAUFLAND_STOREFRONT", "cz")
 
-CSV_FILE = SCRIPTS_DIR / "data" / "shoptet.csv"
-OUTPUT_FILE = SCRIPTS_DIR / "data" / "shoptet_verify_seller_units.csv"
+CSV_FILE = SCRIPTS_DIR / "data" / "shoptet_verify_seller_units.csv"
+OUTPUT_FILE = SCRIPTS_DIR / "data" / "shoptet_verify_seller_units_output.csv"
 
 DEFAULT_TARGET_STOREFRONTS = "cz"
 
 
 def extract_eans_from_csv(csv_file) -> Dict[str, Dict[str, Any]]:
-    """Extract EANs and their details from shoptet.csv"""
+    """Extract EANs and their details from shoptet_verify_seller_units.csv"""
     eans_data = {}
     try:
         with open(csv_file, 'r', encoding='utf-8') as f:
@@ -78,7 +78,7 @@ def sign_request(method, uri, body, timestamp):
     return signature
 
 
-def make_request(method, endpoint, params=None, body=""):
+def make_request(method, endpoint, params=None, body="") -> Tuple[Optional[Any], int, str]:
     """Make authenticated request to Kaufland API"""
     url = build_uri(endpoint, params)
     
@@ -100,26 +100,31 @@ def make_request(method, endpoint, params=None, body=""):
         else:
             response = requests.request(method, url, headers=headers, data=body, timeout=10)
         
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+
         if response.status_code >= 400:
-            return None
-        return response.json()
+            return None, response.status_code, response.text
+        return data, response.status_code, ""
     except Exception as e:
-        return None
+        return None, 0, str(e)
 
 
-def get_product_by_ean(ean: str, storefront: str) -> Optional[Dict[str, Any]]:
+def get_product_by_ean(ean: str, storefront: str) -> Tuple[Optional[Dict[str, Any]], int, str]:
     """Get product details by EAN and storefront"""
-    response = make_request("GET", f"/products/ean/{ean}", {"storefront": storefront})
+    data, status_code, error_msg = make_request("GET", f"/products/ean/{ean}", {"storefront": storefront})
     
-    if not response or not response.get("data"):
-        return None
+    if not data or not data.get("data"):
+        return None, status_code, error_msg
     
-    return response.get("data", {})
+    return data.get("data", {}), status_code, error_msg
 
 
-def get_product_units(id_product: int, storefront: str) -> Optional[List[Dict[str, Any]]]:
+def get_product_units(id_product: int, storefront: str) -> Tuple[Optional[List[Dict[str, Any]]], int, str]:
     """Get units for a product via /units endpoint with id_product filter"""
-    response = make_request("GET", "/units", {
+    data, status_code, error_msg = make_request("GET", "/units", {
         "storefront": storefront,
         "id_product": id_product,
         "fulfillment_type": "fulfilled_by_merchant",
@@ -127,22 +132,22 @@ def get_product_units(id_product: int, storefront: str) -> Optional[List[Dict[st
         "offset": 0,
     })
 
-    if not response:
-        return None
+    if not data:
+        return None, status_code, error_msg
 
-    data = response.get("data")
-    if not isinstance(data, list):
-        return None
+    units_data = data.get("data")
+    if not isinstance(units_data, list):
+        return None, status_code, error_msg
 
-    return data
+    return units_data, status_code, error_msg
 
 
-def get_unit_detail(id_unit: int, storefront: str) -> Optional[Dict[str, Any]]:
+def get_unit_detail(id_unit: int, storefront: str) -> Tuple[Optional[Dict[str, Any]], int, str]:
     """Get single unit detail via /units/{id_unit}"""
-    response = make_request("GET", f"/units/{id_unit}", {"storefront": storefront})
-    if not response or not response.get("data"):
-        return None
-    return response.get("data", {})
+    data, status_code, error_msg = make_request("GET", f"/units/{id_unit}", {"storefront": storefront})
+    if not data or not data.get("data"):
+        return None, status_code, error_msg
+    return data.get("data", {}), status_code, error_msg
 
 
 def main():
@@ -165,7 +170,7 @@ def main():
         'storefront', 'id_product', 'unit_id',
         'condition', 'handling_time', 'id_warehouse',
         'price', 'listing_price', 'amount', 'status',
-        'kaufland_exists', 'unit_exists',
+        'kaufland_exists', 'unit_exists', 'api_error',
     ]
     
     try:
@@ -191,9 +196,36 @@ def main():
                 print(f"[{ean_idx}/{len(eans)}] Processing EAN {ean} ({DEFAULT_TARGET_STOREFRONTS})...", flush=True)
             
             # Step 1: Get product by EAN
-            product = get_product_by_ean(ean, DEFAULT_TARGET_STOREFRONTS)
+            product, status_code, error_msg = get_product_by_ean(ean, DEFAULT_TARGET_STOREFRONTS)
+            
             if not product:
-                errors += 1
+                if status_code != 404:
+                    errors += 1
+                    error_row = {
+                        'ean': ean,
+                        'source_code': eans_data[ean]['code'],
+                        'source_name': eans_data[ean]['name'],
+                        'source_price': eans_data[ean]['price'],
+                        'source_stock': eans_data[ean]['stock'],
+                        'storefront': DEFAULT_TARGET_STOREFRONTS,
+                        'id_product': '',
+                        'unit_id': '',
+                        'condition': '',
+                        'handling_time': '',
+                        'id_warehouse': '',
+                        'price': '',
+                        'listing_price': '',
+                        'amount': '',
+                        'status': '',
+                        'kaufland_exists': 'ERROR',
+                        'unit_exists': 'NO',
+                        'api_error': error_msg or f"HTTP {status_code}",
+                    }
+                    writer.writerow(error_row)
+                    found_eans.add(ean)  # Add to found_eans so it doesn't get processed in Step 4
+                    total_rows += 1
+                    if total_rows % 50 == 0:
+                        f.flush()
                 continue
             
             # Mark this EAN as found
@@ -202,7 +234,36 @@ def main():
             id_product = product.get('id_product')
             
             # Step 2: Get our units via /units endpoint (returns only authenticated seller's units)
-            units = get_product_units(id_product, DEFAULT_TARGET_STOREFRONTS)
+            units, u_status_code, u_error_msg = get_product_units(id_product, DEFAULT_TARGET_STOREFRONTS)
+
+            if units is None and u_status_code != 404 and u_status_code != 200:
+                # API error when fetching units
+                errors += 1
+                error_row = {
+                    'ean': ean,
+                    'source_code': eans_data[ean]['code'],
+                    'source_name': eans_data[ean]['name'],
+                    'source_price': eans_data[ean]['price'],
+                    'source_stock': eans_data[ean]['stock'],
+                    'storefront': DEFAULT_TARGET_STOREFRONTS,
+                    'id_product': id_product,
+                    'unit_id': '',
+                    'condition': '',
+                    'handling_time': '',
+                    'id_warehouse': '',
+                    'price': '',
+                    'listing_price': '',
+                    'amount': '',
+                    'status': '',
+                    'kaufland_exists': 'YES',
+                    'unit_exists': 'ERROR',
+                    'api_error': u_error_msg or f"HTTP {u_status_code}",
+                }
+                writer.writerow(error_row)
+                total_rows += 1
+                if total_rows % 50 == 0:
+                    f.flush()
+                continue
 
             if not units:
                 # Product exists in Kaufland but we have no unit for it
@@ -224,6 +285,7 @@ def main():
                     'status': '',
                     'kaufland_exists': 'YES',
                     'unit_exists': 'NO',
+                    'api_error': '',
                 }
                 writer.writerow(no_unit_row)
                 no_unit_count += 1
