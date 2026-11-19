@@ -2,8 +2,9 @@
 """
 Skript pro aktualizaci ceny existujících nabídek (jednotek) na Kauflandu.
 Čte EAN a price z 'data/prices.csv'.
-Pro storefront 'cz' použije přímo zadanou cenu.
-Pro ostatní storefronty vynásobí cenu koeficientem 1.15 a převede na příslušnou měnu.
+Cenu v CZK navysi o 13 %:
+PL storefront upravenou cenu CZK navysi o 11% a prevede do PLN
+Ostatni storefronty upravenou cenu CZK navysi o 11% a prevede do EUR
 """
 
 from __future__ import annotations
@@ -37,8 +38,9 @@ OUTPUT_CSV_FILE = SCRIPTS_DIR / "data" / "prices_updated.csv"
 
 TARGET_STOREFRONTS = ["cz", "de", "sk", "pl", "es", "fr", "nl", "at", "it"]
 
-MARKUP_MULTIPLIER = Decimal("1.15")
-CZK_PER_EUR = Decimal("24.10")
+MARKUP_MULTIPLIER = Decimal("1.13")
+MARKUP_MULTIPLIER_OTHER_COUNTRY = Decimal("1.11")
+CZK_PER_EUR = Decimal("24.20")
 CZK_PER_PLN = Decimal("5.62")
 
 
@@ -131,17 +133,18 @@ def calculate_target_listing_price(czk_price_halere: int, storefront: str) -> in
     czk_price = Decimal(czk_price_halere) / Decimal("100")
 
     if storefront_key == "cz":
-        # CZ: pouzijeme rovnou cenu v CZK ze vstupu
-        return _to_minor_units(czk_price)
+        # CZ: vstupni cena v CZK + navyseni o 13 %
+        cz_price = czk_price * MARKUP_MULTIPLIER
+        return _to_minor_units(cz_price)
 
     if storefront_key == "pl":
-        # PL: navyseni o 15 %, prevod CZK -> PLN
-        marked_up_czk = czk_price * MARKUP_MULTIPLIER
+        # PL: navyseni o 13 %, nasledne o 11 % a prevod CZK -> PLN
+        marked_up_czk = czk_price * MARKUP_MULTIPLIER * MARKUP_MULTIPLIER_OTHER_COUNTRY
         pln_price = marked_up_czk / CZK_PER_PLN
         return _to_minor_units(pln_price)
 
-    # Ostatni storefronty: navyseni o 15 %, prevod CZK -> EUR
-    marked_up_czk = czk_price * MARKUP_MULTIPLIER
+    # Ostatni storefronty: navyseni o 13 %, nasledne o 11 % a prevod CZK -> EUR
+    marked_up_czk = czk_price * MARKUP_MULTIPLIER * MARKUP_MULTIPLIER_OTHER_COUNTRY
     eur_price = marked_up_czk / CZK_PER_EUR
     return _to_minor_units(eur_price)
 
@@ -272,7 +275,7 @@ def main() -> None:
     )
     
     print(f"\n📊 Aktualizace cen z {CSV_FILE.name}")
-    print(f"Koeficient: {MARKUP_MULTIPLIER} pro ostatní storefronty (mimo CZ)\n")
+    print("Přirážka: CZ +13 %, ostatní storefronty +13 % a +11 %\n")
     
     if not CSV_FILE.exists():
         logger.error(f"Soubor nenalezen: {CSV_FILE}")

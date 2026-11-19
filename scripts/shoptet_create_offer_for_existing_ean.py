@@ -4,9 +4,9 @@ Skript pro zalozeni novych Kaufland nabidek z listu EANu.
 
 - Nacte EANy ze souboru scripts/data/shoptet_new_offer.csv
 - Pro kazdy EAN dohleda cenu v scripts/data/shoptet.csv
-- Cenu v CZK navysi o 13 % a prevede:
-  - PL storefront do PLN (grosze)
-  - Ostatni storefronty do EUR (centy)
+- Cenu v CZK navysi o 13 %:
+- PL storefront upravenou cenu CZK navysi o 11% a prevede do PLN
+- Ostatni storefronty upravenou cenu CZK navysi o 11% a prevede do EUR
 - Pro kazdy storefront vytvori nabidku pres POST /v2/units
 """
 
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 TARGET_STOREFRONTS = ["cz", "de", "sk", "pl", "es", "fr", "nl", "at", "it"]
 
 MARKUP_MULTIPLIER = Decimal("1.13")
-MARKUP_MULTIPLIER_15 = Decimal("1.16")
+MARKUP_MULTIPLIER_OTHER_COUNTRY = Decimal("1.11")
 CZK_PER_EUR = Decimal("24.20")
 CZK_PER_PLN = Decimal("5.62")
 
@@ -88,18 +88,16 @@ def calculate_target_listing_price(czk_price_halere: int, storefront: str) -> in
     czk_price = Decimal(czk_price_halere) / Decimal("100")
 
     if storefront_key == "cz":
-        # CZ: vstupni cena v CZK + navyseni o 13 %
+        # CZ: vstupni cena v CZK + navyseni o MARKUP_MULTIPLIER %
         cz_price = czk_price * MARKUP_MULTIPLIER
         return _to_minor_units(cz_price)
 
     if storefront_key == "pl":
-        # PL: nejdriv navyseni o 13 %, potom prevod CZK -> PLN
-        marked_up_czk = czk_price * MARKUP_MULTIPLIER
+        marked_up_czk = czk_price * MARKUP_MULTIPLIER * MARKUP_MULTIPLIER_OTHER_COUNTRY
         pln_price = marked_up_czk / CZK_PER_PLN
         return _to_minor_units(pln_price)
 
-    # Ostatni storefronty: nejdriv navyseni o 15 %, potom prevod CZK -> EUR
-    marked_up_czk = czk_price * MARKUP_MULTIPLIER_15
+    marked_up_czk = czk_price * MARKUP_MULTIPLIER * MARKUP_MULTIPLIER_OTHER_COUNTRY
     eur_price = marked_up_czk / CZK_PER_EUR
     return _to_minor_units(eur_price)
 
