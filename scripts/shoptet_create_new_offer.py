@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-Skript pro zalozeni novych Kaufland nabidek z listu EANu.
+Skript pro zalozeni novych Kaufland nabidek ze souboru data/shoptet_new_offer.csv.
 
-- Nacte EANy ze souboru data/shoptet_new_offer.csv
-- Pro kazdy EAN dohleda cenu v data/shoptet.csv
-- Cenu v CZK navysi o 13 %:
-- PL storefront upravenou cenu CZK navysi o 11% a prevede do PLN
-- Ostatni storefronty upravenou cenu CZK navysi o 11% a prevede do EUR
+- Nacte EAN a cenu ze sloupce "Cena marketplace (Kč)" ze souboru data/shoptet_new_offer.csv
+- Pro CZ storefront pouzije primo cenu v CZK
+- Pro PL storefront cenu navysi o 10 % a prevede z CZK do PLN
+- Pro ostatni storefronty cenu navysi o 10 % a prevede z CZK do EUR
 - Pro kazdy storefront vytvori nabidku pres POST /v2/units
 """
 
@@ -18,7 +17,7 @@ import sys
 import time
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 import requests
@@ -38,8 +37,7 @@ logger = logging.getLogger(__name__)
 
 TARGET_STOREFRONTS = ["cz", "de", "sk", "pl", "es", "fr", "nl", "at", "it"]
 
-MARKUP_MULTIPLIER = Decimal("1.13")
-MARKUP_MULTIPLIER_OTHER_COUNTRY = Decimal("1.11")
+MARKUP_MULTIPLIER_OTHER_COUNTRY = Decimal("1.10")
 CZK_PER_EUR = Decimal("24.20")
 CZK_PER_PLN = Decimal("5.62")
 
@@ -58,12 +56,20 @@ def normalize_ean(raw: Optional[str]) -> str:
     return ean
 
 
-def parse_czk_price_to_halere(raw_price: Optional[str]) -> Optional[int]:
+def parse_czk_price(raw_price: Optional[str]) -> Optional[Decimal]:
     if not raw_price:
         return None
 
-    normalized = raw_price.strip().replace("\xa0", "").replace(" ", "")
-    normalized = normalized.replace(",", ".")
+    normalized = (
+        raw_price.strip()
+        .replace("\xa0", "")
+        .replace(" ", "")
+        .replace("Kč", "")
+        .replace("kč", "")
+        .replace("CZK", "")
+        .replace("czk", "")
+        .replace(",", ".")
+    )
     if not normalized:
         return None
 
@@ -72,110 +78,59 @@ def parse_czk_price_to_halere(raw_price: Optional[str]) -> Optional[int]:
     except InvalidOperation:
         return None
 
-    if value <= 0:
-        return None
-
-    halere = (value * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    return int(halere)
+    return value if value > 0 else None
 
 
 def _to_minor_units(amount: Decimal) -> int:
     return int((amount * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def calculate_target_listing_price(czk_price_halere: int, storefront: str) -> int:
+def calculate_target_listing_price(czk_price: Decimal, storefront: str) -> int:
     storefront_key = storefront.lower()
-    czk_price = Decimal(czk_price_halere) / Decimal("100")
 
     if storefront_key == "cz":
-        # CZ: vstupni cena v CZK + navyseni o MARKUP_MULTIPLIER %
-        cz_price = czk_price * MARKUP_MULTIPLIER
-        return _to_minor_units(cz_price)
+        return _to_minor_units(czk_price)
 
+    marked_up_czk = czk_price * MARKUP_MULTIPLIER_OTHER_COUNTRY
     if storefront_key == "pl":
-        marked_up_czk = czk_price * MARKUP_MULTIPLIER * MARKUP_MULTIPLIER_OTHER_COUNTRY
-        pln_price = marked_up_czk / CZK_PER_PLN
-        return _to_minor_units(pln_price)
+        return _to_minor_units(marked_up_czk / CZK_PER_PLN)
 
-    marked_up_czk = czk_price * MARKUP_MULTIPLIER * MARKUP_MULTIPLIER_OTHER_COUNTRY
-    eur_price = marked_up_czk / CZK_PER_EUR
-    return _to_minor_units(eur_price)
+    return _to_minor_units(marked_up_czk / CZK_PER_EUR)
 
 
-def load_target_eans(csv_path: Path) -> List[str]:
+def load_offers(csv_path: Path) -> List[Tuple[str, Optional[Decimal]]]:
     if not csv_path.exists():
-        raise FileNotFoundError(f"Soubor s EANy nebyl nalezen: {csv_path}")
+        raise FileNotFoundError(f"Vstupni CSV soubor nebyl nalezen: {csv_path}")
 
-    with open(csv_path, mode="r", encoding="utf-8", newline="") as file_handle:
+    with open(csv_path, mode="r", encoding="utf-8-sig", newline="") as file_handle:
         reader = csv.DictReader(file_handle)
         if not reader.fieldnames:
             raise ValueError(f"CSV soubor nema hlavicku: {csv_path}")
 
         normalized_headers = {header.strip().lower(): header for header in reader.fieldnames if header}
         ean_key = normalized_headers.get("ean")
-        if not ean_key:
-            raise ValueError(f"CSV soubor {csv_path} neobsahuje sloupec 'ean'")
+        price_key = normalized_headers.get("cena marketplace (kč)") or normalized_headers.get("cena marketplace (kc)")
 
-        eans: List[str] = []
+        if not ean_key or not price_key:
+            raise ValueError(
+                f"CSV soubor {csv_path} musi obsahovat sloupce 'EAN' a 'Cena marketplace (Kč)'"
+            )
+
+        offers: List[Tuple[str, Optional[Decimal]]] = []
         seen: Set[str] = set()
-        for row in reader:
-            ean = normalize_ean(row.get(ean_key))
-            if not ean or ean in seen:
-                continue
-            seen.add(ean)
-            eans.append(ean)
-
-    return eans
-
-
-def load_shoptet_offer_data(csv_path: Path) -> Dict[str, Dict[str, Any]]:
-    if not csv_path.exists():
-        raise FileNotFoundError(f"Zdrojovy shoptet CSV nebyl nalezen: {csv_path}")
-
-    offer_data_by_ean: Dict[str, Dict[str, Any]] = {}
-    with open(csv_path, mode="r", encoding="utf-8", newline="") as file_handle:
-        reader = csv.DictReader(file_handle, delimiter=";")
-        if not reader.fieldnames:
-            raise ValueError(f"CSV soubor nema hlavicku: {csv_path}")
-
-        normalized_headers = {header.strip().lower(): header for header in reader.fieldnames if header}
-        ean_key = normalized_headers.get("ean")
-        price_key = normalized_headers.get("price")
-        code_key = normalized_headers.get("code")
-
-        if not ean_key or not price_key or not code_key:
-            raise ValueError(f"CSV soubor {csv_path} neobsahuje sloupce 'ean', 'price' a 'code'")
-
-        for row in reader:
+        for row_num, row in enumerate(reader, start=2):
             ean = normalize_ean(row.get(ean_key))
             if not ean:
+                logger.warning("Radek %s nema vyplneny EAN - preskakuji.", row_num)
+                continue
+            if ean in seen:
                 continue
 
-            price_halere = parse_czk_price_to_halere(row.get(price_key))
-            if price_halere is None:
-                continue
+            seen.add(ean)
+            czk_price = parse_czk_price(row.get(price_key))
+            offers.append((ean, czk_price))
 
-            id_offer = (row.get(code_key) or "").strip()
-            if not id_offer:
-                continue
-
-            offer_data_by_ean[ean] = {
-                "price_halere": price_halere,
-                "id_offer": ean,
-            }
-
-    return offer_data_by_ean
-
-
-def _extract_product_object(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    data = payload.get("data")
-    if isinstance(data, dict):
-        return data
-    if isinstance(data, list) and data:
-        first = data[0]
-        if isinstance(first, dict):
-            return first
-    return None
+    return offers
 
 
 def resolve_product_id_by_ean(client: KauflandAPIClient, ean: str) -> Optional[int]:
@@ -196,23 +151,19 @@ def resolve_product_id_by_ean(client: KauflandAPIClient, ean: str) -> Optional[i
         return None
 
     try:
-        payload = response.json()
+        data = response.json().get("data")
     except ValueError:
         logger.warning("EAN %s vratil nevalidni JSON odpoved.", ean)
         return None
 
-    product = _extract_product_object(payload)
-    if not product:
+    product = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
+    if not isinstance(product, dict):
         logger.warning("Produkt pro EAN %s nebyl v odpovedi nalezen.", ean)
         return None
 
     product_id_raw = product.get("id_product") or product.get("id")
-    if product_id_raw is None:
-        logger.warning("EAN %s nema v odpovedi id_product/id.", ean)
-        return None
-
     try:
-        return int(product_id_raw)
+        return int(product_id_raw) if product_id_raw is not None else None
     except (TypeError, ValueError):
         logger.warning("EAN %s ma nevalidni id produktu: %r", ean, product_id_raw)
         return None
@@ -224,7 +175,6 @@ def create_offer(
     ean: str,
     storefront: str,
     listing_price: int,
-    id_offer: str,
 ) -> Tuple[bool, str]:
     payload = {
         "id_product": id_product,
@@ -232,7 +182,7 @@ def create_offer(
         "listing_price": listing_price,
         "amount": DEFAULT_AMOUNT,
         "handling_time": HANDLING_TIME_DAYS,
-        "id_offer": id_offer,
+        "id_offer": ean,
     }
 
     try:
@@ -284,17 +234,12 @@ def main() -> None:
     )
 
     script_dir = Path(__file__).resolve().parent
-    new_offer_eans_path = script_dir / "data" / "shoptet_new_offer.csv"
-    shoptet_source_path = script_dir / "data" / "shoptet.csv"
+    input_path = script_dir / "data" / "shoptet_new_offer.csv"
     output_path = script_dir / "data" / "shoptet_new_offer_output.csv"
 
-    logger.info("Nacitam EANy z %s", new_offer_eans_path)
-    target_eans = load_target_eans(new_offer_eans_path)
-    logger.info("Nacteno %s unikatnich EANu pro zalozeni nabidek", len(target_eans))
-
-    logger.info("Nacitam ceny z %s", shoptet_source_path)
-    offer_data_by_ean = load_shoptet_offer_data(shoptet_source_path)
-    logger.info("Nacteno %s EANu s cenou a id_offer", len(offer_data_by_ean))
+    logger.info("Nacitam nabidky z %s", input_path)
+    offers = load_offers(input_path)
+    logger.info("Nacteno %s unikatnich EANu pro zalozeni nabidek", len(offers))
 
     client = KauflandAPIClient()
 
@@ -308,16 +253,15 @@ def main() -> None:
         writer = csv.DictWriter(out_f, fieldnames=fieldnames)
         writer.writeheader()
 
-        for index, ean in enumerate(target_eans, start=1):
-            logger.info("Zpracovavam EAN %s/%s: %s", index, len(target_eans), ean)
+        for index, (ean, czk_price) in enumerate(offers, start=1):
+            logger.info("Zpracovavam EAN %s/%s: %s", index, len(offers), ean)
 
-            offer_data = offer_data_by_ean.get(ean)
-            if offer_data is None:
-                logger.warning("EAN %s nema cenu nebo code v souboru shoptet.csv - preskakuji.", ean)
+            if czk_price is None:
+                logger.warning("EAN %s nema validni cenu ve sloupci 'Cena marketplace (Kč)' - preskakuji.", ean)
                 missing_price_count += 1
                 writer.writerow({
                     "ean": ean,
-                    "id_offer": "",
+                    "id_offer": ean,
                     "id_product": "",
                     "storefront": "",
                     "listing_price": "",
@@ -327,15 +271,12 @@ def main() -> None:
                 out_f.flush()
                 continue
 
-            price_halere = int(offer_data["price_halere"])
-            id_offer = str(offer_data["id_offer"])
-
             id_product = resolve_product_id_by_ean(client, ean)
             if id_product is None:
                 missing_product_count += 1
                 writer.writerow({
                     "ean": ean,
-                    "id_offer": id_offer,
+                    "id_offer": ean,
                     "id_product": "",
                     "storefront": "",
                     "listing_price": "",
@@ -346,14 +287,13 @@ def main() -> None:
                 continue
 
             for storefront in TARGET_STOREFRONTS:
-                listing_price = calculate_target_listing_price(price_halere, storefront)
+                listing_price = calculate_target_listing_price(czk_price, storefront)
                 is_created, api_message = create_offer(
                     client=client,
                     id_product=id_product,
                     ean=ean,
                     storefront=storefront,
                     listing_price=listing_price,
-                    id_offer=id_offer,
                 )
                 if is_created:
                     created_count += 1
@@ -361,10 +301,10 @@ def main() -> None:
                 else:
                     failed_count += 1
                     status = "FAILED"
-                
+
                 writer.writerow({
                     "ean": ean,
-                    "id_offer": id_offer,
+                    "id_offer": ean,
                     "id_product": id_product,
                     "storefront": storefront,
                     "listing_price": listing_price,
@@ -373,7 +313,6 @@ def main() -> None:
                 })
                 out_f.flush()
 
-                # Kratka pauza proti API rate limitum
                 time.sleep(REQUEST_DELAY_SECONDS)
 
     logger.info(
@@ -384,6 +323,7 @@ def main() -> None:
         missing_product_count,
     )
     logger.info("Vystup ulozen do %s", output_path)
+
 
 if __name__ == "__main__":
     main()
